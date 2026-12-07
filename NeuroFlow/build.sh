@@ -13,7 +13,7 @@ mkdir -p "$OUT"
 mapfile -t SOURCES < <(find src materials/simulator -name '*.java')
 echo "Compiling ${#SOURCES[@]} source files ..."
 
-javac --release 17 -encoding UTF-8 -Xlint:all -cp "$GSON" -d "$OUT" "${SOURCES[@]}"
+javac --release 17 -encoding UTF-8 -Xlint:all,-classfile -cp "$GSON" -d "$OUT" "${SOURCES[@]}"
 
 (cd "$OUT" && unzip -o -q "../$GSON")
 rm -f "$OUT/META-INF/MANIFEST.MF" "$OUT/module-info.class" \
