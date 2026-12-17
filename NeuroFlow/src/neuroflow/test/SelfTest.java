@@ -15,6 +15,7 @@ import neuroflow.graph.CycleDetectedException;
 import neuroflow.graph.GraphLoader;
 import neuroflow.graph.Node;
 import neuroflow.graph.TaskType;
+import neuroflow.io.DotWriter;
 import neuroflow.io.ReportJson;
 import neuroflow.io.ResultWriter;
 import neuroflow.monitor.MemoryLedger;
@@ -79,6 +80,7 @@ public final class SelfTest {
         testResultWriterAndMain();
         testOptimizations();
         testAbMode();
+        testDotWriter();
 
         System.out.println();
         System.out.println("总计 " + total + " 项断言，失败 " + failed + " 项");
@@ -1048,6 +1050,68 @@ public final class SelfTest {
             fail("A/B 用例失败: " + e);
         } finally {
             deleteTree(tempDir);
+        }
+    }
+
+    // ==================================================================
+    // §10 DOT 可视化
+    // ==================================================================
+
+    private static void testDotWriter() {
+        section("§10 DOT 可视化");
+
+        try {
+            ComputationalGraph simple = LOADER.load(Path.of("materials/graph_simple.json"));
+            PerformanceMonitor monitor = new PerformanceMonitor(false);
+            ExecutorService pool = Executors.newFixedThreadPool(4);
+            Map<String, NodeTiming> timings;
+            try {
+                GraphExecutor executor = new GraphExecutor(simple, pool, 4, monitor);
+                executor.execute();
+                timings = executor.timings();
+            } finally {
+                pool.shutdownNow();
+            }
+
+            String dot = DotWriter.toDot(simple, timings);
+            eq("是 digraph", true, dot.startsWith("digraph neuroflow {"));
+            eq("从左到右排布", true, dot.contains("rankdir=LR"));
+            eq("括号配平", true, dot.chars().filter(c -> c == '}').count() == 1);
+            for (String id : List.of("A", "B", "C", "D")) {
+                eq("声明了节点 " + id, true, dot.contains("\"" + id + "\" [label="));
+            }
+            eq("画出了 4 条边", 4L, dot.lines().filter(l -> l.contains(" -> ")).count());
+            eq("边 A -> B 存在", true, dot.contains("\"A\" -> \"B\";"));
+
+            // 节点标签带实测耗时 + 相对起点偏移；A 是第一个跑的，偏移必然是 0
+            String nodeLineA = dot.lines().filter(l -> l.startsWith("  \"A\" [")).findFirst().orElse("");
+            eq("A 的标签含实测耗时与时间偏移", true, nodeLineA.matches(".*[0-9]+ms  @\\+0ms.*"));
+            eq("A 的耗时数值是真实测量值", true, Long.parseLong(
+                    nodeLineA.replaceAll(".*?\\\\n([0-9]+)ms.*", "$1")) >= 90);
+
+            // 融合节点要用虚线样式 + 紫色，一眼能和普通节点区分开
+            ComputationalGraph linear = LOADER.load(Path.of("materials/graph_linear.json"));
+            FusionResult fusion = new NodeFusionOptimizer().optimize(linear);
+            String fusedDot = DotWriter.toDot(fusion.graph(), Map.of());
+            eq("融合节点用虚线样式", true, fusedDot.contains("style=\"dashed,filled\""));
+            eq("融合节点是紫色", true, fusedDot.contains("#ede9fe"));
+            eq("没有实测耗时时回退到 compute_time_ms", true, fusedDot.contains("120ms"));
+            eq("融合节点的边被改写", true, fusedDot.contains("\"B\" -> \"fused:C+D\";"));
+
+            Path tempDir = null;
+            try {
+                tempDir = Files.createTempDirectory("neuroflow-dot-test-");
+                Path written = DotWriter.write(tempDir, simple, timings);
+                eq("dot 文件已创建", true, Files.exists(written));
+                eq("dot 文件名以 graph_id 开头", true, written.getFileName().toString()
+                        .matches("simple_parallel_\\d{8}_\\d{6}_\\d{3}\\.dot"));
+                eq("写出的内容与 toDot 一致", dot,
+                        Files.readString(written, StandardCharsets.UTF_8));
+            } finally {
+                deleteTree(tempDir);
+            }
+        } catch (Exception e) {
+            fail("DOT 用例失败: " + e);
         }
     }
 

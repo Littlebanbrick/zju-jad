@@ -8,6 +8,7 @@ import neuroflow.exec.SchedulingPolicy;
 import neuroflow.graph.ComputationalGraph;
 import neuroflow.graph.CycleDetectedException;
 import neuroflow.graph.GraphLoader;
+import neuroflow.io.DotWriter;
 import neuroflow.io.ReportJson;
 import neuroflow.io.ResultWriter;
 import neuroflow.monitor.MonitorResult;
@@ -58,6 +59,7 @@ public final class Main {
         String optimizeMode = OPTIMIZE_NONE;
         boolean quiet = false;
         boolean ab = false;
+        boolean dot = false;
         int rounds = DEFAULT_ROUNDS;
 
         for (int i = 0; i < argv.length; i++) {
@@ -85,6 +87,7 @@ public final class Main {
                     }
                 }
                 case "--ab" -> ab = true;
+                case "--dot" -> dot = true;
                 case "--rounds" -> {
                     if (i + 1 >= argv.length) {
                         return usage("--rounds 缺少参数值");
@@ -172,6 +175,16 @@ public final class Main {
         } catch (IOException e) {
             System.err.println("ERROR: 写报告失败: " + e.getMessage());
             return EXIT_REPORT;
+        }
+
+        if (dot) {
+            try {
+                Path dotPath = DotWriter.write(reportDir, effective, executor.timings());
+                System.out.println("DOT: " + dotPath);
+            } catch (IOException e) {
+                System.err.println("ERROR: 写 DOT 失败: " + e.getMessage());
+                return EXIT_REPORT;
+            }
         }
 
         System.out.println("结果: 总耗时 " + metrics.totalTimeMs()
@@ -303,6 +316,7 @@ public final class Main {
         out.println("                     both        两者都启用");
         out.println("  --ab               A/B 多轮对比：对 4 种优化配置各跑 N 轮，写聚合报告");
         out.println("  --rounds <n>       A/B 的轮数，默认 5");
+        out.println("  --dot              额外输出 Graphviz DOT 文件（执行顺序可视化）");
         out.println("  --quiet            不打印采样日志（曲线仍写入报告）");
         out.println("  --help             显示本帮助");
         out.println();
