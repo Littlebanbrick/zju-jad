@@ -2,6 +2,7 @@ package neuroflow.exec;
 
 import neuroflow.graph.ComputationalGraph;
 import neuroflow.graph.Node;
+import neuroflow.monitor.MonitorResult;
 import neuroflow.monitor.PerformanceMonitor;
 
 import java.util.Collections;
@@ -39,6 +40,7 @@ public final class GraphExecutor {
     private final NodeTaskFactory taskFactory = new NodeTaskFactory(futures);
 
     private volatile boolean abortRequested;
+    private volatile MonitorResult metrics;
 
     public GraphExecutor(ComputationalGraph graph, ExecutorService pool, int poolSize,
                          PerformanceMonitor monitor) {
@@ -88,6 +90,8 @@ public final class GraphExecutor {
             Thread.currentThread().interrupt();
         }
 
+        metrics = monitor.end();
+
         Map<String, Future<double[]>> outputs = new LinkedHashMap<>();
         for (Node node : graph.nodes()) {
             CompletableFuture<double[]> future = futures.get(node.id());
@@ -115,6 +119,10 @@ public final class GraphExecutor {
 
     public Throwable firstFailure() {
         return firstFailure.get();
+    }
+
+    public MonitorResult metrics() {
+        return metrics;
     }
 
     private void schedulingLoop() {
@@ -153,8 +161,12 @@ public final class GraphExecutor {
             NodeTask task = null;
             Throwable failure = null;
             try {
+                for (String previous : graph.predecessors(id)) {
+                    monitor.consumeUpstream(previous);
+                }
                 task = taskFactory.create(node, graph);
                 data = task.call();
+                monitor.registerOutput(id, node.outputBytes(), graph.successors(id).size());
             } catch (Throwable t) {
                 failure = t;
                 firstFailure.compareAndSet(null, t);

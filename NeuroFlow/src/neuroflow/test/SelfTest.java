@@ -9,6 +9,9 @@ import neuroflow.graph.CycleDetectedException;
 import neuroflow.graph.GraphLoader;
 import neuroflow.graph.Node;
 import neuroflow.graph.TaskType;
+import neuroflow.monitor.MemoryLedger;
+import neuroflow.monitor.MonitorResult;
+import neuroflow.monitor.ParallelSample;
 import neuroflow.monitor.PerformanceMonitor;
 
 import java.io.IOException;
@@ -31,8 +34,8 @@ import java.util.concurrent.TimeUnit;
  * <p>运行：{@code ./test.sh}（等价于 {@code java -cp out:materials/gson-2.13.2.jar neuroflow.test.SelfTest}），
  * 必须在 NeuroFlow/ 目录下跑，因为真图是从 {@code materials/} 相对路径读的。
  *
- * <p>覆盖范围目前是 M2（图建模 + 加载校验）与 M3（任务封装 + 并发执行引擎）。
- * 监控采样、图优化、结果持久化在后续里程碑补。
+ * <p>覆盖范围：M2（图建模 + 加载校验）、M3（任务封装 + 并发执行引擎）、
+ * M4（采样监控 + 内存记账）。图优化与结果持久化在后续里程碑补。
  */
 public final class SelfTest {
 
@@ -59,6 +62,7 @@ public final class SelfTest {
         testNodeInvariants();
         testNodeTask();
         testExecutor();
+        testMonitor();
 
         System.out.println();
         System.out.println("总计 " + total + " 项断言，失败 " + failed + " 项");
@@ -418,7 +422,7 @@ public final class SelfTest {
         // ---- graph_simple：A(100) → B(50),C(50) → D(30) ----
         // 关键路径 100+50+30 = 180ms；如果 B、C 是串行的，会是 230ms。
         // 时间戳比较是判断「依赖被遵守」和「真并发」最直接的办法。
-        PerformanceMonitor monitor = new PerformanceMonitor();
+        PerformanceMonitor monitor = new PerformanceMonitor(false);
         ExecutorService pool = Executors.newFixedThreadPool(4);
         try {
             ComputationalGraph simple = LOADER.load(Path.of("materials/graph_simple.json"));
@@ -473,7 +477,7 @@ public final class SelfTest {
         // ---- graph_high_parallel：4 个独立根节点，必须真的同时跑 ----
         // 这是验收条款「采样日志至少出现一次 active=4」的地基：
         // 峰值并发如果到不了 4，后面怎么采样都采不到。
-        PerformanceMonitor parallelMonitor = new PerformanceMonitor();
+        PerformanceMonitor parallelMonitor = new PerformanceMonitor(false);
         ExecutorService parallelPool = Executors.newFixedThreadPool(4);
         try {
             ComputationalGraph parallel = LOADER.load(Path.of("materials/graph_high_parallel.json"));
@@ -489,7 +493,7 @@ public final class SelfTest {
         // ---- graph_linear：链式图峰值并发只能是 1 ----
         // 这条防的是「过度并行」：如果工作线程退出计数的时机晚于下游启动，
         // 链式图也会虚报并发 2，利用率就会算出来 > 100%。
-        PerformanceMonitor linearMonitor = new PerformanceMonitor();
+        PerformanceMonitor linearMonitor = new PerformanceMonitor(false);
         ExecutorService linearPool = Executors.newFixedThreadPool(4);
         try {
             ComputationalGraph linear = LOADER.load(Path.of("materials/graph_linear.json"));
@@ -503,7 +507,7 @@ public final class SelfTest {
         }
 
         // ---- abort()：对应 CLI 的 exit 命令，必须让 execute() 提前返回而不是干等 ----
-        PerformanceMonitor abortMonitor = new PerformanceMonitor();
+        PerformanceMonitor abortMonitor = new PerformanceMonitor(false);
         ExecutorService abortPool = Executors.newFixedThreadPool(4);
         try {
             ComputationalGraph linear = LOADER.load(Path.of("materials/graph_linear.json"));
@@ -524,6 +528,120 @@ public final class SelfTest {
             fail("abort 用例失败: " + e);
         } finally {
             abortPool.shutdownNow();
+        }
+    }
+
+    // ==================================================================
+    // §6 监控：采样曲线、指标汇总、内存记账
+    // ==================================================================
+
+    private static void testMonitor() {
+        section("§6 PerformanceMonitor");
+
+        // ---- 控制台日志格式（验收条款 V14）----
+        // 单独抽成 static formatLine 就是为了能在这里逐字符断言，
+        // 不用去劫持 System.out 抓输出。
+        eq("日志行格式", "[time=0231ms] active=3 finished=12 peakMem=128MB",
+                PerformanceMonitor.formatLine(231, 3, 12, 128));
+        eq("毫秒补零到四位", "[time=0000ms] active=0 finished=0 peakMem=0MB",
+                PerformanceMonitor.formatLine(0, 0, 0, 0));
+        eq("超过 999ms 自然变长", "[time=1234ms] active=1 finished=2 peakMem=3MB",
+                PerformanceMonitor.formatLine(1234, 1, 2, 3));
+
+        // ---- MemoryLedger：引用计数式的内存记账（验收条款 V16）----
+        // 记账只看节点输出的数组字节数，不碰 Runtime，所以跟 -Xmx 无关。
+        MemoryLedger ledger = new MemoryLedger();
+        eq("空账本 liveBytes", 0L, ledger.liveBytes());
+
+        // A 的输出 131072 字节，被 B、C 两个下游消费
+        ledger.registerOutput("A", 131072L, 2);
+        eq("A 上市后 liveBytes", 131072L, ledger.liveBytes());
+        eq("A 上市后 peakBytes", 131072L, ledger.peakBytes());
+        eq("在册的输出个数", 1, ledger.outstandingOutputs());
+
+        // B 开始消费：A 还有 1 个消费者，不能释放
+        ledger.onConsume("A");
+        eq("还剩一个消费者时 liveBytes 不变", 131072L, ledger.liveBytes());
+
+        // C 开始消费：A 的消费者归零，释放
+        ledger.onConsume("A");
+        eq("最后一个消费者走后 liveBytes 归零", 0L, ledger.liveBytes());
+        eq("释放后从账本里移除", 0, ledger.outstandingOutputs());
+        // peak 是单调不减的，释放之后不能倒退
+        eq("peakBytes 不因释放而下降", 131072L, ledger.peakBytes());
+
+        // 重复消费不应把 liveBytes 减成负数
+        ledger.onConsume("A");
+        eq("对已释放的输出再消费不影响 liveBytes", 0L, ledger.liveBytes());
+
+        // 峰值记录：两个大输出同时存活时应超过单个
+        ledger.reset();
+        ledger.registerOutput("X", 1_048_576L, 1);
+        ledger.registerOutput("Y", 1_048_576L, 1);
+        eq("两个输出同时存活时的 peakBytes", 2_097_152L, ledger.peakBytes());
+
+        // ---- 采样与指标汇总 ----
+        PerformanceMonitor monitor = new PerformanceMonitor(false);
+        ExecutorService pool = Executors.newFixedThreadPool(4);
+        try {
+            ComputationalGraph simple = LOADER.load(Path.of("materials/graph_simple.json"));
+            GraphExecutor executor = new GraphExecutor(simple, pool, 4, monitor);
+            executor.execute();
+            MonitorResult result = executor.metrics();
+
+            eq("采样点数量足够（180ms / 10ms）", true, result.sampleCount() >= 8);
+            eq("曲线由 0 开始", 0, result.samples().get(0).finishedNodes());
+            eq("曲线最后一点已全部完成", 4,
+                    result.samples().get(result.sampleCount() - 1).finishedNodes());
+            eq("max_concurrency 等于观测到的峰值并发", 2, result.maxConcurrency());
+            eq("max_concurrency 不超过线程池大小", true, result.maxConcurrency() <= 4);
+            eq("利用率格式是两位小数的百分数字符串", true,
+                    result.avgThreadUtilization().matches("\\d+\\.\\d{2}%"));
+            eq("利用率不超过 100%", true,
+                    Double.parseDouble(result.avgThreadUtilization().replace("%", "")) <= 100.0);
+            eq("总耗时与执行时间一致的量级", true, result.totalTimeMs() >= 150 && result.totalTimeMs() < 300);
+
+            // 内存峰值：4 个节点各 128*128*8 = 131072 字节，汇点 D 不产生待消费输出，
+            // 所以 peak 应当落在 131072..393216 之间（>0 是重点，说明记账真的在走）
+            eq("peakMemoryBytes 大于 0", true, result.peakMemoryBytes() > 0);
+            eq("peakMemoryBytes 不超过三个非汇点输出之和", true,
+                    result.peakMemoryBytes() <= 3 * 131072L);
+            // 128*128*8 = 0.125MB，整数截断后就是 0 —— 跟 sample_report.json 里的 0 一致
+            eq("peakMemoryMB 是整数截断结果", 0, result.peakMemoryMB());
+
+            // 采样时间戳必须单调不减
+            boolean monotonic = true;
+            long previous = -1;
+            for (ParallelSample sample : result.samples()) {
+                if (sample.timestampMs() < previous) {
+                    monotonic = false;
+                    break;
+                }
+                previous = sample.timestampMs();
+            }
+            eq("采样时间戳单调不减", true, monotonic);
+        } catch (Exception e) {
+            fail("监控用例失败: " + e);
+        } finally {
+            pool.shutdownNow();
+        }
+
+        // ---- 验收条款 V15 的地基：峰值并发必须真的能到 4 ----
+        PerformanceMonitor parallelMonitor = new PerformanceMonitor(false);
+        ExecutorService parallelPool = Executors.newFixedThreadPool(4);
+        try {
+            ComputationalGraph parallel = LOADER.load(Path.of("materials/graph_high_parallel.json"));
+            GraphExecutor executor = new GraphExecutor(parallel, parallelPool, 4, parallelMonitor);
+            executor.execute();
+            MonitorResult result = executor.metrics();
+            eq("high_parallel max_concurrency 为 4", 4, result.maxConcurrency());
+            eq("high_parallel 峰值并发计数也为 4", 4, parallelMonitor.peakActiveThreads());
+            eq("high_parallel 利用率不超过 100%", true,
+                    Double.parseDouble(result.avgThreadUtilization().replace("%", "")) <= 100.0);
+        } catch (Exception e) {
+            fail("high_parallel 监控用例失败: " + e);
+        } finally {
+            parallelPool.shutdownNow();
         }
     }
 
