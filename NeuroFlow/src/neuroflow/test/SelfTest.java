@@ -1,5 +1,9 @@
 package neuroflow.test;
 
+import com.google.gson.JsonArray;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import neuroflow.Main;
 import neuroflow.exec.GraphExecutor;
 import neuroflow.exec.NodeTask;
 import neuroflow.exec.NodeTaskFactory;
@@ -9,6 +13,7 @@ import neuroflow.graph.CycleDetectedException;
 import neuroflow.graph.GraphLoader;
 import neuroflow.graph.Node;
 import neuroflow.graph.TaskType;
+import neuroflow.io.ResultWriter;
 import neuroflow.monitor.MemoryLedger;
 import neuroflow.monitor.MonitorResult;
 import neuroflow.monitor.ParallelSample;
@@ -18,6 +23,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -63,6 +69,7 @@ public final class SelfTest {
         testNodeTask();
         testExecutor();
         testMonitor();
+        testResultWriterAndMain();
 
         System.out.println();
         System.out.println("总计 " + total + " 项断言，失败 " + failed + " 项");
@@ -642,6 +649,149 @@ public final class SelfTest {
             fail("high_parallel 监控用例失败: " + e);
         } finally {
             parallelPool.shutdownNow();
+        }
+    }
+
+    // ==================================================================
+    // §7 ResultWriter + Main：报告结构与命令行契约
+    // ==================================================================
+
+    private static void testResultWriterAndMain() {
+        section("§7 ResultWriter + Main");
+
+        Path tempDir = null;
+        try {
+            tempDir = Files.createTempDirectory("neuroflow-report-test-");
+
+            // ---- ResultWriter：写出的 JSON 必须和 sample_report.json 同结构 ----
+            ComputationalGraph simple = LOADER.load(Path.of("materials/graph_simple.json"));
+            PerformanceMonitor monitor = new PerformanceMonitor(false);
+            ExecutorService pool = Executors.newFixedThreadPool(4);
+            GraphExecutor executor = new GraphExecutor(simple, pool, 4, monitor);
+            executor.execute();
+            Path report = ResultWriter.write(tempDir, simple, executor.timings(),
+                    executor.metrics(), executor.aborted());
+
+            eq("报告文件已创建", true, Files.exists(report));
+            eq("文件名是 <graph_id>_<时间戳>.json", true,
+                    report.getFileName().toString().matches("simple_parallel_\\d{8}_\\d{6}_\\d{3}\\.json"));
+
+            JsonObject root = JsonParser
+                    .parseString(Files.readString(report, StandardCharsets.UTF_8))
+                    .getAsJsonObject();
+
+            eq("顶层 graph_id", "simple_parallel", root.get("graph_id").getAsString());
+            eq("顶层 total_time_ms 大于 0", true, root.get("total_time_ms").getAsLong() > 0);
+
+            JsonArray order = root.getAsJsonArray("execution_order");
+            eq("execution_order 有 4 条", 4, order.size());
+            for (String field : List.of("node_id", "start_time_ms", "end_time_ms", "duration_ms", "output_size")) {
+                eq("execution_order 条目含 " + field, true,
+                        order.get(0).getAsJsonObject().has(field));
+            }
+            JsonObject firstEntry = order.get(0).getAsJsonObject();
+            eq("第一条是 A", "A", firstEntry.get("node_id").getAsString());
+            eq("output_size 是元素个数", 16384, firstEntry.get("output_size").getAsInt());
+            // start_time_ms 必须是绝对 epoch 毫秒，不能是相对时间
+            eq("start_time_ms 是绝对 epoch 毫秒", true,
+                    firstEntry.get("start_time_ms").getAsLong() > 1_600_000_000_000L);
+            eq("duration_ms 等于 end 减 start", firstEntry.get("end_time_ms").getAsLong()
+                    - firstEntry.get("start_time_ms").getAsLong(), firstEntry.get("duration_ms").getAsLong());
+
+            JsonObject metrics = root.getAsJsonObject("performance_metrics");
+            for (String field : List.of("peak_memory_mb", "max_concurrency",
+                    "avg_thread_utilization", "parallelism_curve")) {
+                eq("performance_metrics 含 " + field, true, metrics.has(field));
+            }
+            eq("max_concurrency 为 2", 2, metrics.get("max_concurrency").getAsInt());
+            // 这一条最容易写错：样例里它是字符串 "30.88%"，不是数字
+            eq("avg_thread_utilization 是字符串", true,
+                    metrics.get("avg_thread_utilization").getAsJsonPrimitive().isString());
+            eq("avg_thread_utilization 形如 NN.NN%", true,
+                    metrics.get("avg_thread_utilization").getAsString().matches("\\d+\\.\\d{2}%"));
+
+            JsonArray curve = metrics.getAsJsonArray("parallelism_curve");
+            eq("parallelism_curve 非空", true, curve.size() > 0);
+            for (String field : List.of("timestamp_ms", "active_threads", "finished_nodes")) {
+                eq("曲线点含 " + field, true, curve.get(0).getAsJsonObject().has(field));
+            }
+
+            JsonObject extensions = root.getAsJsonObject("extensions");
+            eq("extensions.peak_memory_bytes 大于 0", true,
+                    extensions.get("peak_memory_bytes").getAsLong() > 0);
+            eq("extensions.aborted 为 false", false, extensions.get("aborted").getAsBoolean());
+            eq("extensions 记录了 JSON 库版本", "Gson 2.13.2",
+                    extensions.getAsJsonObject("toolchain").get("json_library").getAsString());
+
+            // ---- Main：退出码契约 ----
+            Path cliDir = tempDir.resolve("cli");
+
+            eq("Main 正常执行返回 0", 0, Main.run(new String[]{
+                    "--graph", "materials/graph_simple.json",
+                    "--reportDir", cliDir.toString(), "--quiet"}));
+            eq("Main 写出恰好一份报告", 1, countJson(cliDir));
+
+            eq("缺少 --graph 返回 2", 2, Main.run(new String[]{
+                    "--reportDir", cliDir.toString()}));
+            eq("缺少 --reportDir 返回 2", 2, Main.run(new String[]{
+                    "--graph", "materials/graph_simple.json"}));
+            eq("未知选项返回 2", 2, Main.run(new String[]{
+                    "--graph", "materials/graph_simple.json",
+                    "--reportDir", cliDir.toString(), "--nope"}));
+            eq("图文件不存在返回 1", 1, Main.run(new String[]{
+                    "--graph", "materials/no_such_graph.json",
+                    "--reportDir", cliDir.toString(), "--quiet"}));
+
+            // 带环的图：ERROR + 退出码 1，且不该留下报告
+            Path cycleGraph = tempDir.resolve("bad_cycle.json");
+            Files.writeString(cycleGraph, """
+                    {"graph_id": "cycle",
+                     "nodes": [
+                       {"id": "A", "task_type": "add", "output_dims": [8, 8], "compute_time_ms": 1},
+                       {"id": "B", "task_type": "add", "output_dims": [8, 8], "compute_time_ms": 1}],
+                     "edges": [{"from": "A", "to": "B"}, {"from": "B", "to": "A"}]}
+                    """, StandardCharsets.UTF_8);
+            Path cycleDir = tempDir.resolve("cycle-out");
+            eq("有环的图返回 1", 1, Main.run(new String[]{
+                    "--graph", cycleGraph.toString(), "--reportDir", cycleDir.toString(), "--quiet"}));
+            eq("有环的图不写报告", 0, countJson(cycleDir));
+
+            // 报告目录被一个普通文件占住 -> 写不进去 -> 退出码 3
+            Path blockedDir = tempDir.resolve("blocked");
+            Files.writeString(blockedDir, "not a directory", StandardCharsets.UTF_8);
+            eq("报告目录不可用时返回 3", 3, Main.run(new String[]{
+                    "--graph", "materials/graph_simple.json",
+                    "--reportDir", blockedDir.toString(), "--quiet"}));
+        } catch (Exception e) {
+            fail("ResultWriter / Main 用例失败: " + e);
+        } finally {
+            deleteTree(tempDir);
+        }
+    }
+
+    private static int countJson(Path dir) throws IOException {
+        if (dir == null || !Files.isDirectory(dir)) {
+            return 0;
+        }
+        try (var stream = Files.list(dir)) {
+            return (int) stream.filter(p -> p.getFileName().toString().endsWith(".json")).count();
+        }
+    }
+
+    private static void deleteTree(Path dir) {
+        if (dir == null || !Files.exists(dir)) {
+            return;
+        }
+        try (var stream = Files.walk(dir)) {
+            stream.sorted(Comparator.reverseOrder()).forEach(path -> {
+                try {
+                    Files.deleteIfExists(path);
+                } catch (IOException ignored) {
+                    // 清理失败不影响测试结论
+                }
+            });
+        } catch (IOException ignored) {
+            // 同上
         }
     }
 

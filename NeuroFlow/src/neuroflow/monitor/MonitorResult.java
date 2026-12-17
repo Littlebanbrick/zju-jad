@@ -8,7 +8,8 @@ public record MonitorResult(
         long peakMemoryBytes,
         int maxConcurrency,
         String avgThreadUtilization,
-        long totalTimeMs
+        long totalTimeMs,
+        int poolSize
 ) {
 
     public MonitorResult {

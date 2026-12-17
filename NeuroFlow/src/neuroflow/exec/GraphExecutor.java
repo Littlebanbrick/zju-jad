@@ -41,6 +41,7 @@ public final class GraphExecutor {
 
     private volatile boolean abortRequested;
     private volatile MonitorResult metrics;
+    private final AtomicBoolean abortSignal = new AtomicBoolean();
 
     public GraphExecutor(ComputationalGraph graph, ExecutorService pool, int poolSize,
                          PerformanceMonitor monitor) {
@@ -103,6 +104,7 @@ public final class GraphExecutor {
     }
 
     public void abort() {
+        abortSignal.set(true);
         abortRequested = true;
         pool.shutdownNow();
         for (CompletableFuture<double[]> future : futures.values()) {
@@ -123,6 +125,10 @@ public final class GraphExecutor {
 
     public MonitorResult metrics() {
         return metrics;
+    }
+
+    public boolean aborted() {
+        return abortSignal.get();
     }
 
     private void schedulingLoop() {

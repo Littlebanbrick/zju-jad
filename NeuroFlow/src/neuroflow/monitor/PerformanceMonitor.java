@@ -84,7 +84,8 @@ public final class PerformanceMonitor {
                 ledger.peakBytes(),
                 maxConcurrency,
                 String.format(Locale.ROOT, "%.2f%%", utilization),
-                elapsedMs());
+                elapsedMs(),
+                poolSize);
     }
 
     public void enter() {
@@ -172,7 +173,7 @@ public final class PerformanceMonitor {
         }
     }
 
-    private long elapsedMs() {
+    public long elapsedMs() {
         return (System.nanoTime() - startNanos) / 1_000_000L;
     }
 }
