@@ -17,6 +17,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -33,11 +34,13 @@ public final class GraphExecutor {
     private final ConcurrentHashMap<String, Integer> inDegree = new ConcurrentHashMap<>();
     private final Map<String, CompletableFuture<double[]>> futures = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, NodeTiming> timings = new ConcurrentHashMap<>();
-    private final BlockingQueue<String> ready = new LinkedBlockingQueue<>();
+    private final BlockingQueue<String> ready;
     private final CountDownLatch done;
     private final AtomicBoolean started = new AtomicBoolean();
     private final AtomicReference<Throwable> firstFailure = new AtomicReference<>();
-    private final NodeTaskFactory taskFactory = new NodeTaskFactory(futures);
+    private final NodeTaskFactory taskFactory;
+    private final SchedulingPolicy policy;
+    private final Semaphore workerSlots;
 
     private volatile boolean abortRequested;
     private volatile MonitorResult metrics;
@@ -45,6 +48,12 @@ public final class GraphExecutor {
 
     public GraphExecutor(ComputationalGraph graph, ExecutorService pool, int poolSize,
                          PerformanceMonitor monitor) {
+        this(graph, pool, poolSize, monitor, new FifoPolicy(), Map.of());
+    }
+
+    public GraphExecutor(ComputationalGraph graph, ExecutorService pool, int poolSize,
+                         PerformanceMonitor monitor, SchedulingPolicy policy,
+                         Map<String, int[]> fusedParts) {
         if (graph == null) {
             throw new IllegalArgumentException("graph must not be null");
         }
@@ -55,10 +64,18 @@ public final class GraphExecutor {
         this.pool = Objects.requireNonNull(pool, "pool");
         this.poolSize = poolSize;
         this.monitor = Objects.requireNonNull(monitor, "monitor");
+        this.policy = Objects.requireNonNull(policy, "policy");
+        this.ready = policy.createReadyQueue();
+        this.workerSlots = new Semaphore(poolSize);
+        this.taskFactory = new NodeTaskFactory(futures, fusedParts == null ? Map.of() : fusedParts);
         this.done = new CountDownLatch(graph.nodeCount());
         for (Node node : graph.nodes()) {
             inDegree.put(node.id(), graph.initialInDegree(node.id()));
         }
+    }
+
+    public SchedulingPolicy policy() {
+        return policy;
     }
 
     public Map<String, Future<double[]>> execute() {
@@ -147,8 +164,15 @@ public final class GraphExecutor {
                 continue;
             }
             try {
+                workerSlots.acquire();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+            try {
                 submit(id);
             } catch (Throwable t) {
+                workerSlots.release();
                 firstFailure.compareAndSet(null, t);
                 done.countDown();
             }
@@ -182,6 +206,7 @@ public final class GraphExecutor {
                             node.outputElements(), task.upstreamCount(), task.upstreamElements()));
                 }
                 monitor.exit();
+                workerSlots.release();
             }
             if (failure == null) {
                 future.complete(data);

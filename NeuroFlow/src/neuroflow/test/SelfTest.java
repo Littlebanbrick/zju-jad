@@ -4,7 +4,9 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import neuroflow.Main;
+import neuroflow.exec.FifoPolicy;
 import neuroflow.exec.GraphExecutor;
+import neuroflow.exec.MemoryReleaseFirstPolicy;
 import neuroflow.exec.NodeTask;
 import neuroflow.exec.NodeTaskFactory;
 import neuroflow.exec.NodeTiming;
@@ -18,16 +20,20 @@ import neuroflow.monitor.MemoryLedger;
 import neuroflow.monitor.MonitorResult;
 import neuroflow.monitor.ParallelSample;
 import neuroflow.monitor.PerformanceMonitor;
+import neuroflow.optimize.FusionResult;
+import neuroflow.optimize.NodeFusionOptimizer;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -41,7 +47,7 @@ import java.util.concurrent.TimeUnit;
  * 必须在 NeuroFlow/ 目录下跑，因为真图是从 {@code materials/} 相对路径读的。
  *
  * <p>覆盖范围：M2（图建模 + 加载校验）、M3（任务封装 + 并发执行引擎）、
- * M4（采样监控 + 内存记账）。图优化与结果持久化在后续里程碑补。
+ * M4（采样监控 + 内存记账）、M5（结果持久化 + 命令行）、M6（两种图优化）。
  */
 public final class SelfTest {
 
@@ -70,6 +76,7 @@ public final class SelfTest {
         testExecutor();
         testMonitor();
         testResultWriterAndMain();
+        testOptimizations();
 
         System.out.println();
         System.out.println("总计 " + total + " 项断言，失败 " + failed + " 项");
@@ -792,6 +799,168 @@ public final class SelfTest {
             });
         } catch (IOException ignored) {
             // 同上
+        }
+    }
+
+    // ==================================================================
+    // §8 图优化：① 释放优先调度 ② 节点融合
+    // ==================================================================
+
+    private static void testOptimizations() {
+        section("§8 图优化");
+
+        // ---- ① MemoryReleaseFirstPolicy：优先级队列的排序（纯逻辑，不涉时间）----
+        try {
+            ComputationalGraph pressure = LOADER.load(Path.of("materials/graph_memory_pressure.json"));
+            MemoryReleaseFirstPolicy policy = new MemoryReleaseFirstPolicy(pressure);
+            Map<String, Long> critical = pressure.criticalPathFromSink();
+
+            // REL_i 一旦开始就能把 BIG_i 那 8MB 还掉；BIG_i 自己的输出只进不出
+            eq("REL 的优先级高于 BIG", true,
+                    policy.priority("REL1", critical) > policy.priority("BIG1", critical));
+            eq("BIG 的优先级为 0（它的启动不释放任何上游）", 0.0, policy.priority("BIG1", critical));
+            eq("priority 公式里用了关键路径做分母", true,
+                    policy.priority("REL1", critical) > 0.0);
+
+            BlockingQueue<String> queue = policy.createReadyQueue();
+            for (String id : List.of("BIG1", "BIG2", "SM1", "REL1", "REL2")) {
+                queue.offer(id);
+            }
+            List<String> drained = new ArrayList<>();
+            String next;
+            while ((next = queue.poll()) != null) {
+                drained.add(next);
+            }
+            eq("就绪队列把会释放内存的节点排到前面",
+                    List.of("REL1", "REL2", "BIG1", "BIG2", "SM1"), drained);
+
+            // 同样的输入必须给出同样的出队顺序，否则 A/B 对比就没有可比性
+            BlockingQueue<String> again = policy.createReadyQueue();
+            for (String id : List.of("REL2", "SM1", "BIG2", "REL1", "BIG1")) {
+                again.offer(id);
+            }
+            List<String> drainedAgain = new ArrayList<>();
+            while ((next = again.poll()) != null) {
+                drainedAgain.add(next);
+            }
+            eq("插入顺序不同、出队顺序相同（确定性）", drained, drainedAgain);
+
+            // FIFO 基线：插入顺序即出队顺序
+            BlockingQueue<String> fifo = new FifoPolicy().createReadyQueue();
+            for (String id : List.of("BIG1", "SM1", "REL1")) {
+                fifo.offer(id);
+            }
+            eq("FIFO 基线按插入顺序出队", "BIG1", fifo.poll());
+            eq("FIFO 策略名为 none", "none", new FifoPolicy().name());
+        } catch (Exception e) {
+            fail("调度策略用例失败: " + e);
+        }
+
+        // ---- ② NodeFusionOptimizer ----
+        try {
+            ComputationalGraph linear = LOADER.load(Path.of("materials/graph_linear.json"));
+            FusionResult fusion = new NodeFusionOptimizer().optimize(linear);
+
+            eq("linear_chain 5 个节点融合后剩 4 个", 4, fusion.graph().nodeCount());
+            eq("融合确实发生了", true, fusion.applied());
+            eq("只融合了一对", 1, fusion.merges().size());
+
+            FusionResult.Merge merge = fusion.merges().get(0);
+            eq("融合的是 C(add) + D(relu)", "C", merge.addNodeId());
+            eq("融合的是 C(add) + D(relu) 的 relu 侧", "D", merge.reluNodeId());
+            eq("融合节点 id", "fused:C+D", merge.fusedId());
+            eq("两段耗时分别保留", List.of(60, 60),
+                    List.of(fusion.fusedParts().get("fused:C+D")[0], fusion.fusedParts().get("fused:C+D")[1]));
+
+            Node fusedNode = fusion.graph().node("fused:C+D");
+            eq("融合节点类型", TaskType.FUSED_ADD_RELU, fusedNode.taskType());
+            eq("融合节点耗时是两段之和", 120, fusedNode.computeTimeMs());
+            eq("融合节点输出维度不变", 512 * 512, fusedNode.outputElements());
+
+            // 图结构被正确改写：A -> B -> fused:C+D -> E
+            eq("融合节点的前驱是 B", List.of("B"), fusion.graph().predecessors("fused:C+D"));
+            eq("融合节点的后继是 E", List.of("E"), fusion.graph().successors("fused:C+D"));
+            eq("B 的后继变成融合节点", List.of("fused:C+D"), fusion.graph().successors("B"));
+            eq("E 的前驱变成融合节点", List.of("fused:C+D"), fusion.graph().predecessors("E"));
+            eq("融合后仍是无环合法图", List.of("A", "B", "fused:C+D", "E"),
+                    fusion.graph().topologicalOrder());
+            eq("融合后边数少了一条", 3, fusion.graph().edgeCount());
+
+            // 阈值：add/relu 各 60ms，阈值 100 时不该融合
+            eq("阈值不足时不融合", 5,
+                    new NodeFusionOptimizer(100).optimize(linear).graph().nodeCount());
+
+            // 另外三张图没有 add->relu 的单链结构，不该被改动
+            eq("graph_simple 不融合", 4,
+                    new NodeFusionOptimizer().optimize(LOADER.load(Path.of("materials/graph_simple.json")))
+                            .graph().nodeCount());
+            eq("graph_complex 不融合", 7,
+                    new NodeFusionOptimizer().optimize(LOADER.load(Path.of("materials/graph_complex.json")))
+                            .graph().nodeCount());
+            eq("graph_memory_pressure 不融合（add 接的是 add 和 relu 链）", 33,
+                    new NodeFusionOptimizer()
+                            .optimize(LOADER.load(Path.of("materials/graph_memory_pressure.json")))
+                            .graph().nodeCount());
+
+            // 融合后的图必须真的能跑：fusedParts 要传进 NodeTask，否则两段耗时对不上
+            PerformanceMonitor monitor = new PerformanceMonitor(false);
+            ExecutorService pool = Executors.newFixedThreadPool(4);
+            try {
+                GraphExecutor executor = new GraphExecutor(fusion.graph(), pool, 4, monitor,
+                        new FifoPolicy(), fusion.fusedParts());
+                Map<String, Future<double[]>> outputs = executor.execute();
+                eq("融合图执行后仍有 4 个输出", 4, outputs.size());
+                eq("融合节点输出元素数", 262144, outputs.get("fused:C+D").get().length);
+                eq("融合图全部节点完成", 4, monitor.finishedNodes());
+            } finally {
+                pool.shutdownNow();
+            }
+        } catch (Exception e) {
+            fail("节点融合用例失败: " + e);
+        }
+
+        // ---- 优化前后对比：策略① 应该压低内存峰值 ----
+        // 这张图是专门造的：8 条「8MB 大张量」分支 + 一条小张量长链。
+        // FIFO 会先把 8 个大张量都算出来（它们的消费者排在线程池队列后面），
+        // 释放优先则让每个大张量的消费者插队，把峰值压到 4 个并发左右。
+        try {
+            ComputationalGraph pressure = LOADER.load(Path.of("materials/graph_memory_pressure.json"));
+
+            PerformanceMonitor fifoMonitor = new PerformanceMonitor(false);
+            ExecutorService fifoPool = Executors.newFixedThreadPool(4);
+            long fifoPeak;
+            long fifoTime;
+            try {
+                GraphExecutor executor = new GraphExecutor(pressure, fifoPool, 4, fifoMonitor);
+                executor.execute();
+                fifoPeak = executor.metrics().peakMemoryBytes();
+                fifoTime = executor.metrics().totalTimeMs();
+            } finally {
+                fifoPool.shutdownNow();
+            }
+
+            PerformanceMonitor optMonitor = new PerformanceMonitor(false);
+            ExecutorService optPool = Executors.newFixedThreadPool(4);
+            long optPeak;
+            long optTime;
+            try {
+                GraphExecutor executor = new GraphExecutor(pressure, optPool, 4, optMonitor,
+                        new MemoryReleaseFirstPolicy(pressure), Map.of());
+                executor.execute();
+                optPeak = executor.metrics().peakMemoryBytes();
+                optTime = executor.metrics().totalTimeMs();
+            } finally {
+                optPool.shutdownNow();
+            }
+
+            eq("释放优先不增加内存峰值（FIFO " + fifoPeak / 1048576 + "MB -> 优化 "
+                    + optPeak / 1048576 + "MB）", true, optPeak <= fifoPeak);
+            eq("优化后总耗时没有明显变差（FIFO " + fifoTime + "ms -> 优化 " + optTime + "ms）",
+                    true, optTime <= fifoTime * 2 + 200);
+            eq("两者都跑完了全部 33 个节点", 33, optMonitor.finishedNodes());
+            eq("两者峰值并发都是 4", fifoMonitor.peakActiveThreads(), optMonitor.peakActiveThreads());
+        } catch (Exception e) {
+            fail("优化对比用例失败: " + e);
         }
     }
 

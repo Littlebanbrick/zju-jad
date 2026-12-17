@@ -35,6 +35,12 @@ public final class ResultWriter {
 
     public static Path write(Path reportDir, ComputationalGraph graph, Map<String, NodeTiming> timings,
                              MonitorResult metrics, boolean aborted) throws IOException {
+        return write(reportDir, graph, timings, metrics, aborted, defaultOptimizations(graph));
+    }
+
+    public static Path write(Path reportDir, ComputationalGraph graph, Map<String, NodeTiming> timings,
+                             MonitorResult metrics, boolean aborted,
+                             ReportJson.Optimizations optimizations) throws IOException {
         if (reportDir == null) {
             throw new IllegalArgumentException("reportDir must not be null");
         }
@@ -45,7 +51,8 @@ public final class ResultWriter {
             throw new IllegalArgumentException("metrics must not be null");
         }
 
-        ReportJson.Report report = build(graph, timings == null ? Map.of() : timings, metrics, aborted);
+        ReportJson.Report report = build(graph, timings == null ? Map.of() : timings, metrics, aborted,
+                optimizations == null ? defaultOptimizations(graph) : optimizations);
 
         Files.createDirectories(reportDir);
         String fileName = graph.graphId() + "_" + LocalDateTime.now().format(STAMP) + ".json";
@@ -54,8 +61,15 @@ public final class ResultWriter {
         return target;
     }
 
+    public static ReportJson.Optimizations defaultOptimizations(ComputationalGraph graph) {
+        return new ReportJson.Optimizations(
+                new ReportJson.NodeFusionInfo(false, graph.nodeCount(), graph.nodeCount(), List.of()),
+                new ReportJson.MemoryReleaseFirstInfo(false, "none", ""));
+    }
+
     public static ReportJson.Report build(ComputationalGraph graph, Map<String, NodeTiming> timings,
-                                          MonitorResult metrics, boolean aborted) {
+                                          MonitorResult metrics, boolean aborted,
+                                          ReportJson.Optimizations optimizations) {
         List<NodeTiming> ordered = new ArrayList<>(timings.values());
         ordered.sort(Comparator.comparingLong(NodeTiming::startTimeMs).thenComparing(NodeTiming::nodeId));
 
@@ -95,6 +109,7 @@ public final class ResultWriter {
                 graph.edgeCount(),
                 metrics.sampleCount(),
                 aborted,
+                optimizations == null ? defaultOptimizations(graph) : optimizations,
                 toolchain);
 
         return new ReportJson.Report(

@@ -47,7 +47,38 @@ public final class ReportJson {
             int edgeCount,
             int sampleCount,
             boolean aborted,
+            Optimizations optimizations,
             Toolchain toolchain
+    ) {
+    }
+
+    public record Optimizations(
+            NodeFusionInfo nodeFusion,
+            MemoryReleaseFirstInfo memoryReleaseFirst
+    ) {
+    }
+
+    public record NodeFusionInfo(
+            boolean applied,
+            int nodesBefore,
+            int nodesAfter,
+            List<MergeInfo> merges
+    ) {
+    }
+
+    public record MergeInfo(
+            String fusedId,
+            String addNodeId,
+            String reluNodeId,
+            int addMs,
+            int reluMs
+    ) {
+    }
+
+    public record MemoryReleaseFirstInfo(
+            boolean applied,
+            String policy,
+            String priorityFormula
     ) {
     }
 

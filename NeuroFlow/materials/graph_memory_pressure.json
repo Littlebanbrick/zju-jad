@@ -1,0 +1,433 @@
+{
+  "graph_id": "memory_pressure",
+  "description": "8 big 1024x1024 branches (8MB each, released right after use) next to a 16-node small chain",
+  "nodes": [
+    {
+      "id": "R",
+      "task_type": "matrix_multiply",
+      "output_dims": [
+        64,
+        64
+      ],
+      "compute_time_ms": 5
+    },
+    {
+      "id": "BIG1",
+      "task_type": "add",
+      "output_dims": [
+        1024,
+        1024
+      ],
+      "compute_time_ms": 5
+    },
+    {
+      "id": "BIG2",
+      "task_type": "add",
+      "output_dims": [
+        1024,
+        1024
+      ],
+      "compute_time_ms": 5
+    },
+    {
+      "id": "BIG3",
+      "task_type": "add",
+      "output_dims": [
+        1024,
+        1024
+      ],
+      "compute_time_ms": 5
+    },
+    {
+      "id": "BIG4",
+      "task_type": "add",
+      "output_dims": [
+        1024,
+        1024
+      ],
+      "compute_time_ms": 5
+    },
+    {
+      "id": "BIG5",
+      "task_type": "add",
+      "output_dims": [
+        1024,
+        1024
+      ],
+      "compute_time_ms": 5
+    },
+    {
+      "id": "BIG6",
+      "task_type": "add",
+      "output_dims": [
+        1024,
+        1024
+      ],
+      "compute_time_ms": 5
+    },
+    {
+      "id": "BIG7",
+      "task_type": "add",
+      "output_dims": [
+        1024,
+        1024
+      ],
+      "compute_time_ms": 5
+    },
+    {
+      "id": "BIG8",
+      "task_type": "add",
+      "output_dims": [
+        1024,
+        1024
+      ],
+      "compute_time_ms": 5
+    },
+    {
+      "id": "REL1",
+      "task_type": "add",
+      "output_dims": [
+        1024,
+        1024
+      ],
+      "compute_time_ms": 5
+    },
+    {
+      "id": "REL2",
+      "task_type": "add",
+      "output_dims": [
+        1024,
+        1024
+      ],
+      "compute_time_ms": 5
+    },
+    {
+      "id": "REL3",
+      "task_type": "add",
+      "output_dims": [
+        1024,
+        1024
+      ],
+      "compute_time_ms": 5
+    },
+    {
+      "id": "REL4",
+      "task_type": "add",
+      "output_dims": [
+        1024,
+        1024
+      ],
+      "compute_time_ms": 5
+    },
+    {
+      "id": "REL5",
+      "task_type": "add",
+      "output_dims": [
+        1024,
+        1024
+      ],
+      "compute_time_ms": 5
+    },
+    {
+      "id": "REL6",
+      "task_type": "add",
+      "output_dims": [
+        1024,
+        1024
+      ],
+      "compute_time_ms": 5
+    },
+    {
+      "id": "REL7",
+      "task_type": "add",
+      "output_dims": [
+        1024,
+        1024
+      ],
+      "compute_time_ms": 5
+    },
+    {
+      "id": "REL8",
+      "task_type": "add",
+      "output_dims": [
+        1024,
+        1024
+      ],
+      "compute_time_ms": 5
+    },
+    {
+      "id": "SM1",
+      "task_type": "relu",
+      "output_dims": [
+        64,
+        64
+      ],
+      "compute_time_ms": 5
+    },
+    {
+      "id": "SM2",
+      "task_type": "relu",
+      "output_dims": [
+        64,
+        64
+      ],
+      "compute_time_ms": 5
+    },
+    {
+      "id": "SM3",
+      "task_type": "relu",
+      "output_dims": [
+        64,
+        64
+      ],
+      "compute_time_ms": 5
+    },
+    {
+      "id": "SM4",
+      "task_type": "relu",
+      "output_dims": [
+        64,
+        64
+      ],
+      "compute_time_ms": 5
+    },
+    {
+      "id": "SM5",
+      "task_type": "relu",
+      "output_dims": [
+        64,
+        64
+      ],
+      "compute_time_ms": 5
+    },
+    {
+      "id": "SM6",
+      "task_type": "relu",
+      "output_dims": [
+        64,
+        64
+      ],
+      "compute_time_ms": 5
+    },
+    {
+      "id": "SM7",
+      "task_type": "relu",
+      "output_dims": [
+        64,
+        64
+      ],
+      "compute_time_ms": 5
+    },
+    {
+      "id": "SM8",
+      "task_type": "relu",
+      "output_dims": [
+        64,
+        64
+      ],
+      "compute_time_ms": 5
+    },
+    {
+      "id": "SM9",
+      "task_type": "relu",
+      "output_dims": [
+        64,
+        64
+      ],
+      "compute_time_ms": 5
+    },
+    {
+      "id": "SM10",
+      "task_type": "relu",
+      "output_dims": [
+        64,
+        64
+      ],
+      "compute_time_ms": 5
+    },
+    {
+      "id": "SM11",
+      "task_type": "relu",
+      "output_dims": [
+        64,
+        64
+      ],
+      "compute_time_ms": 5
+    },
+    {
+      "id": "SM12",
+      "task_type": "relu",
+      "output_dims": [
+        64,
+        64
+      ],
+      "compute_time_ms": 5
+    },
+    {
+      "id": "SM13",
+      "task_type": "relu",
+      "output_dims": [
+        64,
+        64
+      ],
+      "compute_time_ms": 5
+    },
+    {
+      "id": "SM14",
+      "task_type": "relu",
+      "output_dims": [
+        64,
+        64
+      ],
+      "compute_time_ms": 5
+    },
+    {
+      "id": "SM15",
+      "task_type": "relu",
+      "output_dims": [
+        64,
+        64
+      ],
+      "compute_time_ms": 5
+    },
+    {
+      "id": "SM16",
+      "task_type": "relu",
+      "output_dims": [
+        64,
+        64
+      ],
+      "compute_time_ms": 5
+    }
+  ],
+  "edges": [
+    {
+      "from": "R",
+      "to": "BIG1"
+    },
+    {
+      "from": "R",
+      "to": "BIG2"
+    },
+    {
+      "from": "R",
+      "to": "BIG3"
+    },
+    {
+      "from": "R",
+      "to": "BIG4"
+    },
+    {
+      "from": "R",
+      "to": "BIG5"
+    },
+    {
+      "from": "R",
+      "to": "BIG6"
+    },
+    {
+      "from": "R",
+      "to": "BIG7"
+    },
+    {
+      "from": "R",
+      "to": "BIG8"
+    },
+    {
+      "from": "BIG1",
+      "to": "REL1"
+    },
+    {
+      "from": "BIG2",
+      "to": "REL2"
+    },
+    {
+      "from": "BIG3",
+      "to": "REL3"
+    },
+    {
+      "from": "BIG4",
+      "to": "REL4"
+    },
+    {
+      "from": "BIG5",
+      "to": "REL5"
+    },
+    {
+      "from": "BIG6",
+      "to": "REL6"
+    },
+    {
+      "from": "BIG7",
+      "to": "REL7"
+    },
+    {
+      "from": "BIG8",
+      "to": "REL8"
+    },
+    {
+      "from": "R",
+      "to": "SM1"
+    },
+    {
+      "from": "SM1",
+      "to": "SM2"
+    },
+    {
+      "from": "SM2",
+      "to": "SM3"
+    },
+    {
+      "from": "SM3",
+      "to": "SM4"
+    },
+    {
+      "from": "SM4",
+      "to": "SM5"
+    },
+    {
+      "from": "SM5",
+      "to": "SM6"
+    },
+    {
+      "from": "SM6",
+      "to": "SM7"
+    },
+    {
+      "from": "SM7",
+      "to": "SM8"
+    },
+    {
+      "from": "SM8",
+      "to": "SM9"
+    },
+    {
+      "from": "SM9",
+      "to": "SM10"
+    },
+    {
+      "from": "SM10",
+      "to": "SM11"
+    },
+    {
+      "from": "SM11",
+      "to": "SM12"
+    },
+    {
+      "from": "SM12",
+      "to": "SM13"
+    },
+    {
+      "from": "SM13",
+      "to": "SM14"
+    },
+    {
+      "from": "SM14",
+      "to": "SM15"
+    },
+    {
+      "from": "SM15",
+      "to": "SM16"
+    }
+  ]
+}

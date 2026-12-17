@@ -1,13 +1,19 @@
 package neuroflow;
 
 import neuroflow.cli.ConsoleReader;
+import neuroflow.exec.FifoPolicy;
 import neuroflow.exec.GraphExecutor;
+import neuroflow.exec.MemoryReleaseFirstPolicy;
+import neuroflow.exec.SchedulingPolicy;
 import neuroflow.graph.ComputationalGraph;
 import neuroflow.graph.CycleDetectedException;
 import neuroflow.graph.GraphLoader;
+import neuroflow.io.ReportJson;
 import neuroflow.io.ResultWriter;
 import neuroflow.monitor.MonitorResult;
 import neuroflow.monitor.PerformanceMonitor;
+import neuroflow.optimize.FusionResult;
+import neuroflow.optimize.NodeFusionOptimizer;
 
 import java.io.IOException;
 import java.io.PrintStream;
@@ -15,6 +21,10 @@ import java.nio.charset.MalformedInputException;
 import java.nio.file.AccessDeniedException;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -26,6 +36,13 @@ public final class Main {
     private static final int EXIT_REPORT = 3;
     private static final int POOL_SIZE = 4;
 
+    private static final String OPTIMIZE_NONE = "none";
+    private static final String OPTIMIZE_FUSION = "fusion";
+    private static final String OPTIMIZE_MEM_RELEASE = "mem-release";
+    private static final String OPTIMIZE_BOTH = "both";
+    private static final Set<String> OPTIMIZE_MODES =
+            Set.of(OPTIMIZE_NONE, OPTIMIZE_FUSION, OPTIMIZE_MEM_RELEASE, OPTIMIZE_BOTH);
+
     private Main() {
     }
 
@@ -36,6 +53,7 @@ public final class Main {
     public static int run(String[] argv) {
         Path graphPath = null;
         Path reportDir = null;
+        String optimizeMode = OPTIMIZE_NONE;
         boolean quiet = false;
 
         for (int i = 0; i < argv.length; i++) {
@@ -51,6 +69,16 @@ public final class Main {
                         return usage("--reportDir 缺少参数值");
                     }
                     reportDir = Path.of(argv[++i]);
+                }
+                case "--optimize" -> {
+                    if (i + 1 >= argv.length) {
+                        return usage("--optimize 缺少参数值");
+                    }
+                    optimizeMode = argv[++i];
+                    if (!OPTIMIZE_MODES.contains(optimizeMode)) {
+                        return usage("未知的优化模式: " + optimizeMode
+                                + "（可用: none / fusion / mem-release / both）");
+                    }
                 }
                 case "--quiet" -> quiet = true;
                 case "--help", "-h" -> {
@@ -81,14 +109,29 @@ public final class Main {
             return EXIT_FAILURE;
         }
 
+        boolean fuse = OPTIMIZE_FUSION.equals(optimizeMode) || OPTIMIZE_BOTH.equals(optimizeMode);
+        boolean memRelease = OPTIMIZE_MEM_RELEASE.equals(optimizeMode) || OPTIMIZE_BOTH.equals(optimizeMode);
+
+        FusionResult fusion = null;
+        ComputationalGraph effective = graph;
+        if (fuse) {
+            fusion = new NodeFusionOptimizer().optimize(graph);
+            effective = fusion.graph();
+        }
+
         PerformanceMonitor monitor = new PerformanceMonitor(!quiet);
         ExecutorService pool = Executors.newFixedThreadPool(POOL_SIZE);
-        GraphExecutor executor = new GraphExecutor(graph, pool, POOL_SIZE, monitor);
+        SchedulingPolicy policy = memRelease
+                ? new MemoryReleaseFirstPolicy(effective)
+                : new FifoPolicy();
+        GraphExecutor executor = new GraphExecutor(effective, pool, POOL_SIZE, monitor, policy,
+                fusion == null ? Map.of() : fusion.fusedParts());
 
         System.out.println("NeuroFlow: graph=" + graph.graphId()
-                + " nodes=" + graph.nodeCount()
-                + " edges=" + graph.edgeCount()
-                + " pool=" + POOL_SIZE);
+                + " nodes=" + effective.nodeCount()
+                + " edges=" + effective.edgeCount()
+                + " pool=" + POOL_SIZE
+                + " optimize=" + optimizeMode);
 
         ConsoleReader.start(executor, monitor);
         executor.execute();
@@ -101,7 +144,8 @@ public final class Main {
         MonitorResult metrics = executor.metrics();
         Path report;
         try {
-            report = ResultWriter.write(reportDir, graph, executor.timings(), metrics, executor.aborted());
+            report = ResultWriter.write(reportDir, effective, executor.timings(), metrics,
+                    executor.aborted(), describeOptimizations(graph, fusion, policy, memRelease));
         } catch (IOException e) {
             System.err.println("ERROR: 写报告失败: " + e.getMessage());
             return EXIT_REPORT;
@@ -114,6 +158,25 @@ public final class Main {
         System.out.println("报告: " + report);
 
         return failure == null ? EXIT_OK : EXIT_FAILURE;
+    }
+
+    private static ReportJson.Optimizations describeOptimizations(ComputationalGraph input,
+                                                                  FusionResult fusion,
+                                                                  SchedulingPolicy policy,
+                                                                  boolean memRelease) {
+        ComputationalGraph effective = fusion == null ? input : fusion.graph();
+        List<ReportJson.MergeInfo> merges = new ArrayList<>();
+        if (fusion != null) {
+            for (FusionResult.Merge merge : fusion.merges()) {
+                merges.add(new ReportJson.MergeInfo(merge.fusedId(), merge.addNodeId(),
+                        merge.reluNodeId(), merge.addMs(), merge.reluMs()));
+            }
+        }
+        return new ReportJson.Optimizations(
+                new ReportJson.NodeFusionInfo(fusion != null && fusion.applied(),
+                        input.nodeCount(), effective.nodeCount(), merges),
+                new ReportJson.MemoryReleaseFirstInfo(memRelease, policy.name(),
+                        memRelease ? MemoryReleaseFirstPolicy.PRIORITY_FORMULA : ""));
     }
 
     private static String describe(IOException e) {
@@ -136,10 +199,16 @@ public final class Main {
     }
 
     private static void printUsage(PrintStream out) {
-        out.println("用法: java -jar NeuroFlow.jar --graph <file> --reportDir <dir> [--quiet] [--help]");
+        out.println("用法: java -jar NeuroFlow.jar --graph <file> --reportDir <dir>"
+                + " [--optimize none|fusion|mem-release|both] [--quiet] [--help]");
         out.println();
         out.println("  --graph <file>     计算图 JSON 文件（DAG 描述）");
         out.println("  --reportDir <dir>  报告输出目录，不存在时自动创建");
+        out.println("  --optimize <mode>  图优化策略，默认 none");
+        out.println("                     none        基线，不优化");
+        out.println("                     fusion      节点融合（连续无分支的 add+relu 合并）");
+        out.println("                     mem-release 释放内存优先调度");
+        out.println("                     both        两者都启用");
         out.println("  --quiet            不打印采样日志（曲线仍写入报告）");
         out.println("  --help             显示本帮助");
         out.println();
