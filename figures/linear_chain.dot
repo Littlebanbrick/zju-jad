@@ -1,0 +1,18 @@
+digraph neuroflow {
+  rankdir=LR;
+  graph [fontname="Noto Sans Mono CJK SC", fontsize=12, labelloc=t,
+         label="linear_chain   nodes=5   edges=4"];
+  node [shape=box, style="rounded,filled", fontname="Noto Sans Mono CJK SC", fontsize=10];
+  edge [color="#555555", arrowsize=0.7];
+
+  "A" [label="A\nMATRIX_MULTIPLY\n109ms  @+0ms", fillcolor="#dbeafe", style="rounded,filled"];
+  "B" [label="B\nRELU\n68ms  @+110ms", fillcolor="#dcfce7", style="rounded,filled"];
+  "C" [label="C\nADD\n61ms  @+179ms", fillcolor="#fef9c3", style="rounded,filled"];
+  "D" [label="D\nRELU\n64ms  @+241ms", fillcolor="#dcfce7", style="rounded,filled"];
+  "E" [label="E\nSOFTMAX\n88ms  @+306ms", fillcolor="#fce7f3", style="rounded,filled"];
+
+  "A" -> "B";
+  "B" -> "C";
+  "C" -> "D";
+  "D" -> "E";
+}

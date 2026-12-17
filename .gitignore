@@ -6,6 +6,7 @@ out/
 *.jar
 GameLib.zip
 GameLib-report.pdf
+NeuroFlow-report.pdf
 
 # 运行时数据（用户库存，不进版本库）
 game_lib.dat
