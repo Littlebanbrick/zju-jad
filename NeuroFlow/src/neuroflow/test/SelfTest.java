@@ -1,17 +1,29 @@
 package neuroflow.test;
 
+import neuroflow.exec.GraphExecutor;
+import neuroflow.exec.NodeTask;
+import neuroflow.exec.NodeTaskFactory;
+import neuroflow.exec.NodeTiming;
 import neuroflow.graph.ComputationalGraph;
 import neuroflow.graph.CycleDetectedException;
 import neuroflow.graph.GraphLoader;
 import neuroflow.graph.Node;
 import neuroflow.graph.TaskType;
+import neuroflow.monitor.PerformanceMonitor;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 /**
  * NeuroFlow 自测。和 GameLib 工程一样，不引 JUnit：手写断言 + 计数 + 非零退出码。
@@ -19,7 +31,8 @@ import java.util.Objects;
  * <p>运行：{@code ./test.sh}（等价于 {@code java -cp out:materials/gson-2.13.2.jar neuroflow.test.SelfTest}），
  * 必须在 NeuroFlow/ 目录下跑，因为真图是从 {@code materials/} 相对路径读的。
  *
- * <p>覆盖范围目前是 M2（图建模 + 加载校验）。执行引擎、监控、优化在后续里程碑补。
+ * <p>覆盖范围目前是 M2（图建模 + 加载校验）与 M3（任务封装 + 并发执行引擎）。
+ * 监控采样、图优化、结果持久化在后续里程碑补。
  */
 public final class SelfTest {
 
@@ -44,6 +57,8 @@ public final class SelfTest {
         testRealGraphs();
         testBrokenGraphs();
         testNodeInvariants();
+        testNodeTask();
+        testExecutor();
 
         System.out.println();
         System.out.println("总计 " + total + " 项断言，失败 " + failed + " 项");
@@ -291,6 +306,225 @@ public final class SelfTest {
 
         // toString 要能打出维度，而不是 int[] 的哈希值
         eq("toString 可读", true, node.toString().contains("128x128"));
+    }
+
+    // ==================================================================
+    // §4 NodeTask：唯一允许调用 TaskSimulator 的地方
+    // ==================================================================
+
+    private static void testNodeTask() {
+        section("§4 NodeTask");
+
+        // 8x8 = 64 个元素、1ms，跑得快，不拖慢测试
+        try {
+            double[] out = new NodeTask(new Node("R", TaskType.RELU, new int[]{8, 8}, 1), List.of()).call();
+            eq("普通节点输出元素数", 64, out.length);
+        } catch (Exception e) {
+            fail("普通节点执行失败: " + e);
+        }
+
+        // 上游 Future 必须真的被消费，而不是「声明了上游却没用」。
+        // upstreamElements 记录的就是从 Future 里取出来的张量总元素数。
+        CompletableFuture<double[]> upstreamA = new CompletableFuture<>();
+        upstreamA.complete(new double[128 * 128]);
+        NodeTask consumer = new NodeTask(
+                new Node("B", TaskType.RELU, new int[]{128, 128}, 1), List.of(upstreamA));
+        eq("执行前的 upstreamCount", 0, consumer.upstreamCount());
+        try {
+            consumer.call();
+        } catch (Exception e) {
+            fail("带上游的执行失败: " + e);
+        }
+        eq("执行后的 upstreamCount", 1, consumer.upstreamCount());
+        eq("执行后的 upstreamElements", 16384L, consumer.upstreamElements());
+
+        // 这张护栏最重要的作用：一旦调度顺序写错（上游还没完成就提交下游），
+        // 必须立刻抛异常，而不是让 4 个工作线程全部阻塞在 get() 上把线程池憋死。
+        NodeTask blocked = new NodeTask(
+                new Node("C", TaskType.RELU, new int[]{8, 8}, 1), List.of(new CompletableFuture<>()));
+        long before = System.nanoTime();
+        throwsException("上游未完成时快速失败", IllegalStateException.class, blocked::call);
+        long elapsedMs = (System.nanoTime() - before) / 1_000_000L;
+        eq("失败是立刻发生而不是阻塞", true, elapsedMs < 500);
+
+        CompletableFuture<double[]> nullFuture = new CompletableFuture<>();
+        nullFuture.complete(null);
+        throwsException("上游返回 null", IllegalStateException.class,
+                new NodeTask(new Node("D", TaskType.ADD, new int[]{8, 8}, 1), List.of(nullFuture))::call);
+
+        // 融合节点的两段耗时必须精确还原（原 add 的 ms + 原 relu 的 ms），
+        // 不能从总耗时对半切，否则 A/B 对比就不再是同一个负载了
+        throwsException("融合节点缺两段耗时", IllegalArgumentException.class,
+                () -> new NodeTask(new Node("F", TaskType.FUSED_ADD_RELU, new int[]{8, 8}, 10), List.of(), null));
+        throwsException("融合节点两段耗时之和不等于总耗时", IllegalArgumentException.class,
+                () -> new NodeTask(new Node("F", TaskType.FUSED_ADD_RELU, new int[]{8, 8}, 10), List.of(),
+                        new int[]{3, 3}));
+        throwsException("融合节点两段耗时为负", IllegalArgumentException.class,
+                () -> new NodeTask(new Node("F", TaskType.FUSED_ADD_RELU, new int[]{8, 8}, 10), List.of(),
+                        new int[]{-1, 11}));
+        throwsException("非融合节点不该带两段耗时", IllegalArgumentException.class,
+                () -> new NodeTask(new Node("G", TaskType.ADD, new int[]{8, 8}, 10), List.of(),
+                        new int[]{5, 5}));
+
+        try {
+            double[] fusedOut = new NodeTask(
+                    new Node("F", TaskType.FUSED_ADD_RELU, new int[]{8, 8}, 10), List.of(),
+                    new int[]{4, 6}).call();
+            eq("融合节点输出元素数", 64, fusedOut.length);
+        } catch (Exception e) {
+            fail("融合节点执行失败: " + e);
+        }
+
+        // NodeTaskFactory：按图里的前驱列表装配上游 Future
+        try {
+            ComputationalGraph simple = LOADER.load(Path.of("materials/graph_simple.json"));
+
+            // 缺上游 future 必须报错，而不是静默当成「没有上游」跑出一个假的依赖满足
+            throwsException("缺少上游 future", IllegalStateException.class,
+                    () -> new NodeTaskFactory(new HashMap<>()).create(simple.node("B"), simple));
+
+            // 根节点没有前驱，用空 map 也能装配
+            NodeTask rootTask = new NodeTaskFactory(new HashMap<>()).create(simple.node("A"), simple);
+            eq("根节点的上游数", 0, rootTask.upstreamCount());
+
+            Map<String, CompletableFuture<double[]>> futures = new HashMap<>();
+            futures.put("A", new CompletableFuture<>());
+            futures.get("A").complete(new double[128 * 128]);
+            NodeTask assembled = new NodeTaskFactory(futures).create(simple.node("B"), simple);
+            assembled.call();
+            eq("工厂装配出的 B 消费了 A 的输出", 16384L, assembled.upstreamElements());
+
+            // 汇点 D 有两个上游（B 和 C），装配顺序应跟图的 predecessors 一致
+            futures.put("B", new CompletableFuture<>());
+            futures.put("C", new CompletableFuture<>());
+            futures.get("B").complete(new double[128 * 128]);
+            futures.get("C").complete(new double[128 * 128]);
+            NodeTask sinkTask = new NodeTaskFactory(futures).create(simple.node("D"), simple);
+            sinkTask.call();
+            eq("汇点 D 的上游数", 2, sinkTask.upstreamCount());
+            eq("汇点 D 的上游元素总数", 32768L, sinkTask.upstreamElements());
+        } catch (Exception e) {
+            fail("NodeTaskFactory 装配失败: " + e);
+        }
+    }
+
+    // ==================================================================
+    // §5 GraphExecutor：动态拓扑调度 + Future 发布顺序
+    // ==================================================================
+
+    private static void testExecutor() {
+        section("§5 GraphExecutor");
+
+        // ---- graph_simple：A(100) → B(50),C(50) → D(30) ----
+        // 关键路径 100+50+30 = 180ms；如果 B、C 是串行的，会是 230ms。
+        // 时间戳比较是判断「依赖被遵守」和「真并发」最直接的办法。
+        PerformanceMonitor monitor = new PerformanceMonitor();
+        ExecutorService pool = Executors.newFixedThreadPool(4);
+        try {
+            ComputationalGraph simple = LOADER.load(Path.of("materials/graph_simple.json"));
+            GraphExecutor executor = new GraphExecutor(simple, pool, 4, monitor);
+
+            long before = System.currentTimeMillis();
+            Map<String, Future<double[]>> outputs = executor.execute();
+            long elapsed = System.currentTimeMillis() - before;
+
+            eq("返回的 future 个数", 4, outputs.size());
+            eq("全部完成后 finishedNodes", 4, monitor.finishedNodes());
+            eq("结束时 activeThreads 归零", 0, monitor.activeThreads());
+            eq("graph_simple 峰值并发为 2", 2, monitor.peakActiveThreads());
+            for (String id : List.of("A", "B", "C", "D")) {
+                eq(id + " 的输出元素数", 16384, outputs.get(id).get().length);
+            }
+
+            Map<String, NodeTiming> timings = executor.timings();
+            NodeTiming a = timings.get("A");
+            NodeTiming b = timings.get("B");
+            NodeTiming c = timings.get("C");
+            NodeTiming d = timings.get("D");
+
+            // 依赖被遵守：A 结束后才有 B、C
+            eq("A 在 B 开始前结束", true, a.endTimeMs() <= b.startTimeMs());
+            eq("A 在 C 开始前结束", true, a.endTimeMs() <= c.startTimeMs());
+            // 真并发：B、C 的时间窗有重叠，而不是一个跑完另一个才开始
+            eq("B 与 C 时间窗重叠", true,
+                    b.startTimeMs() < c.endTimeMs() && c.startTimeMs() < b.endTimeMs());
+            eq("D 在 B 和 C 都结束后才开始", true,
+                    d.startTimeMs() >= Math.max(b.endTimeMs(), c.endTimeMs()));
+            // 总耗时应该贴着关键路径 180ms，而不是串行的 230ms
+            eq("总耗时接近关键路径而不是串行总和", true, elapsed >= 170 && elapsed < 250);
+
+            // Future 真的被消费了：计数与元素数都对得上
+            eq("A 没有上游", 0, a.upstreamCount());
+            eq("B 消费 1 个上游", 1, b.upstreamCount());
+            eq("B 消费上游元素数", 16384L, b.upstreamElements());
+            eq("D 消费 2 个上游", 2, d.upstreamCount());
+            eq("D 消费上游元素数", 32768L, d.upstreamElements());
+            eq("A 记录的 output_size", 16384, a.outputSize());
+            eq("A 的耗时约 100ms", true, a.durationMs() >= 90 && a.durationMs() < 200);
+
+            // execute() 只允许调一次：第二次进来时入度表已经被改成全 0，跑不出正确结果
+            throwsException("execute 只能调用一次", IllegalStateException.class, executor::execute);
+        } catch (Exception e) {
+            fail("graph_simple 执行失败: " + e);
+        } finally {
+            pool.shutdownNow();
+        }
+
+        // ---- graph_high_parallel：4 个独立根节点，必须真的同时跑 ----
+        // 这是验收条款「采样日志至少出现一次 active=4」的地基：
+        // 峰值并发如果到不了 4，后面怎么采样都采不到。
+        PerformanceMonitor parallelMonitor = new PerformanceMonitor();
+        ExecutorService parallelPool = Executors.newFixedThreadPool(4);
+        try {
+            ComputationalGraph parallel = LOADER.load(Path.of("materials/graph_high_parallel.json"));
+            new GraphExecutor(parallel, parallelPool, 4, parallelMonitor).execute();
+            eq("high_parallel 峰值并发为 4", 4, parallelMonitor.peakActiveThreads());
+            eq("high_parallel 完成 5 个节点", 5, parallelMonitor.finishedNodes());
+        } catch (Exception e) {
+            fail("graph_high_parallel 执行失败: " + e);
+        } finally {
+            parallelPool.shutdownNow();
+        }
+
+        // ---- graph_linear：链式图峰值并发只能是 1 ----
+        // 这条防的是「过度并行」：如果工作线程退出计数的时机晚于下游启动，
+        // 链式图也会虚报并发 2，利用率就会算出来 > 100%。
+        PerformanceMonitor linearMonitor = new PerformanceMonitor();
+        ExecutorService linearPool = Executors.newFixedThreadPool(4);
+        try {
+            ComputationalGraph linear = LOADER.load(Path.of("materials/graph_linear.json"));
+            new GraphExecutor(linear, linearPool, 4, linearMonitor).execute();
+            eq("linear_chain 峰值并发为 1", 1, linearMonitor.peakActiveThreads());
+            eq("linear_chain 完成 5 个节点", 5, linearMonitor.finishedNodes());
+        } catch (Exception e) {
+            fail("graph_linear 执行失败: " + e);
+        } finally {
+            linearPool.shutdownNow();
+        }
+
+        // ---- abort()：对应 CLI 的 exit 命令，必须让 execute() 提前返回而不是干等 ----
+        PerformanceMonitor abortMonitor = new PerformanceMonitor();
+        ExecutorService abortPool = Executors.newFixedThreadPool(4);
+        try {
+            ComputationalGraph linear = LOADER.load(Path.of("materials/graph_linear.json"));
+            GraphExecutor executor = new GraphExecutor(linear, abortPool, 4, abortMonitor);
+            // 用 delayedExecutor 而不是在测试里自写睡眠：src/ 里不该出现任何自写的等待/随机数，
+            // 计算负载一律走官方 TaskSimulator（验收条款 V5）
+            CompletableFuture.delayedExecutor(120, TimeUnit.MILLISECONDS).execute(executor::abort);
+
+            long before = System.currentTimeMillis();
+            executor.execute();
+            long elapsed = System.currentTimeMillis() - before;
+
+            // 完整跑完需要 360ms，中止后应远早于此
+            eq("abort 后 execute 提前返回", true, elapsed < 320);
+            eq("abort 后并非所有节点都完成", true, abortMonitor.finishedNodes() < 5);
+            eq("abort 后 activeThreads 归零", 0, abortMonitor.activeThreads());
+        } catch (Exception e) {
+            fail("abort 用例失败: " + e);
+        } finally {
+            abortPool.shutdownNow();
+        }
     }
 
     // ==================================================================
