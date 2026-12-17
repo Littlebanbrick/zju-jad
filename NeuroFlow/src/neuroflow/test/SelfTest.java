@@ -15,6 +15,7 @@ import neuroflow.graph.CycleDetectedException;
 import neuroflow.graph.GraphLoader;
 import neuroflow.graph.Node;
 import neuroflow.graph.TaskType;
+import neuroflow.io.ReportJson;
 import neuroflow.io.ResultWriter;
 import neuroflow.monitor.MemoryLedger;
 import neuroflow.monitor.MonitorResult;
@@ -77,6 +78,7 @@ public final class SelfTest {
         testMonitor();
         testResultWriterAndMain();
         testOptimizations();
+        testAbMode();
 
         System.out.println();
         System.out.println("总计 " + total + " 项断言，失败 " + failed + " 项");
@@ -961,6 +963,91 @@ public final class SelfTest {
             eq("两者峰值并发都是 4", fifoMonitor.peakActiveThreads(), optMonitor.peakActiveThreads());
         } catch (Exception e) {
             fail("优化对比用例失败: " + e);
+        }
+    }
+
+    // ==================================================================
+    // §9 A/B 多轮统计
+    // ==================================================================
+
+    private static void testAbMode() {
+        section("§9 A/B 多轮统计");
+
+        // 统计算法本身：10 / 20 / 30 这组数手算就能核对
+        ReportJson.Stats stats = ResultWriter.stats(List.of(10L, 20L, 30L));
+        eq("mean", 20.0, stats.mean());
+        eq("min", 10L, stats.min());
+        eq("max", 30L, stats.max());
+        eq("samples 保留原始值", List.of(10L, 20L, 30L), stats.samples());
+        // 总体标准差 sqrt(((10-20)^2 + 0 + (30-20)^2) / 3) = sqrt(200/3)
+        eq("std 是总体标准差", true, Math.abs(stats.std() - Math.sqrt(200.0 / 3.0)) < 1e-9);
+        // 只有一轮时 std 应为 0，而不是 NaN（报告里 n=1 也得能写出来）
+        eq("单样本 std 为 0", 0.0, ResultWriter.stats(List.of(42L)).std());
+        eq("空输入不炸", 0.0, ResultWriter.stats(List.of()).mean());
+
+        Path tempDir = null;
+        try {
+            tempDir = Files.createTempDirectory("neuroflow-ab-test-");
+
+            int code = Main.run(new String[]{
+                    "--graph", "materials/graph_simple.json",
+                    "--reportDir", tempDir.toString(),
+                    "--ab", "--rounds", "1", "--quiet"});
+            eq("--ab 正常返回 0", 0, code);
+            eq("--ab 只写一份聚合报告（不是每轮一份）", 1, countJson(tempDir));
+
+            Path abFile;
+            try (var stream = Files.list(tempDir)) {
+                abFile = stream.filter(p -> p.getFileName().toString().startsWith("ab_"))
+                        .findFirst().orElse(null);
+            }
+            eq("聚合报告文件名以 ab_ 开头", true, abFile != null && abFile.getFileName().toString()
+                    .matches("ab_simple_parallel_\\d{8}_\\d{6}_\\d{3}\\.json"));
+
+            JsonObject root = JsonParser
+                    .parseString(Files.readString(abFile, StandardCharsets.UTF_8)).getAsJsonObject();
+            eq("graph_id", "simple_parallel", root.get("graph_id").getAsString());
+            eq("rounds 记录在报告里", 1, root.get("rounds").getAsInt());
+            eq("线程池大小", 4, root.get("pool_size").getAsInt());
+
+            JsonArray modes = root.getAsJsonArray("modes");
+            eq("4 种配置", 4, modes.size());
+            List<String> modeNames = new ArrayList<>();
+            for (int i = 0; i < modes.size(); i++) {
+                modeNames.add(modes.get(i).getAsJsonObject().get("mode").getAsString());
+            }
+            eq("配置顺序固定（便于报告制表）",
+                    List.of("none", "fusion", "mem-release", "both"), modeNames);
+
+            JsonObject firstMode = modes.get(0).getAsJsonObject();
+            for (String key : List.of("peak_memory_bytes", "total_time_ms", "max_concurrency")) {
+                eq("配置含统计块 " + key, true, firstMode.has(key));
+                JsonObject block = firstMode.getAsJsonObject(key);
+                for (String field : List.of("mean", "std", "min", "max", "samples")) {
+                    eq(key + " 含 " + field, true, block.has(field));
+                }
+            }
+            eq("samples 长度等于轮数", 1,
+                    firstMode.getAsJsonObject("total_time_ms").getAsJsonArray("samples").size());
+            eq("graph_simple 每轮 4 个节点", 4, firstMode.get("node_count").getAsInt());
+            eq("graph_simple 每轮 4 条边", 4, firstMode.get("edge_count").getAsInt());
+            eq("max_concurrency 均值", 2.0,
+                    firstMode.getAsJsonObject("max_concurrency").get("mean").getAsDouble());
+
+            // --rounds 的参数校验
+            eq("--rounds 0 返回 2", 2, Main.run(new String[]{
+                    "--graph", "materials/graph_simple.json",
+                    "--reportDir", tempDir.toString(), "--rounds", "0"}));
+            eq("--rounds 非数字返回 2", 2, Main.run(new String[]{
+                    "--graph", "materials/graph_simple.json",
+                    "--reportDir", tempDir.toString(), "--rounds", "abc"}));
+            eq("--rounds 缺值返回 2", 2, Main.run(new String[]{
+                    "--graph", "materials/graph_simple.json",
+                    "--reportDir", tempDir.toString(), "--rounds"}));
+        } catch (Exception e) {
+            fail("A/B 用例失败: " + e);
+        } finally {
+            deleteTree(tempDir);
         }
     }
 

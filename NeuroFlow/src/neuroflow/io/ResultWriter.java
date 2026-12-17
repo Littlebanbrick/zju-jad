@@ -61,6 +61,42 @@ public final class ResultWriter {
         return target;
     }
 
+    public static Path writeAb(Path reportDir, ReportJson.AbReport report) throws IOException {
+        if (reportDir == null) {
+            throw new IllegalArgumentException("reportDir must not be null");
+        }
+        if (report == null) {
+            throw new IllegalArgumentException("report must not be null");
+        }
+        Files.createDirectories(reportDir);
+        String fileName = "ab_" + report.graphId() + "_" + LocalDateTime.now().format(STAMP) + ".json";
+        Path target = reportDir.resolve(fileName);
+        Files.writeString(target, GSON.toJson(report), StandardCharsets.UTF_8);
+        return target;
+    }
+
+    public static ReportJson.Stats stats(List<Long> values) {
+        if (values == null || values.isEmpty()) {
+            return new ReportJson.Stats(0.0, 0.0, 0L, 0L, List.of());
+        }
+        long sum = 0;
+        long min = Long.MAX_VALUE;
+        long max = Long.MIN_VALUE;
+        for (long value : values) {
+            sum += value;
+            min = Math.min(min, value);
+            max = Math.max(max, value);
+        }
+        double mean = (double) sum / values.size();
+        double variance = 0.0;
+        for (long value : values) {
+            double delta = value - mean;
+            variance += delta * delta;
+        }
+        variance /= values.size();
+        return new ReportJson.Stats(mean, Math.sqrt(variance), min, max, List.copyOf(values));
+    }
+
     public static ReportJson.Optimizations defaultOptimizations(ComputationalGraph graph) {
         return new ReportJson.Optimizations(
                 new ReportJson.NodeFusionInfo(false, graph.nodeCount(), graph.nodeCount(), List.of()),

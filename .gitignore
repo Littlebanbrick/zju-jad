@@ -18,3 +18,6 @@ data/
 
 # 模板原文备份（内容已并入 GameLib-report.typ）
 *.typ.bak
+
+# NeuroFlow 运行产物（每次跑文件名带时间戳，可随时重新生成；只进提交的 ZIP，不进版本库）
+NeuroFlow/results/

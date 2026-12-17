@@ -88,4 +88,31 @@ public final class ReportJson {
             String os
     ) {
     }
+
+    public record AbReport(
+            String graphId,
+            int rounds,
+            int poolSize,
+            List<ModeResult> modes
+    ) {
+    }
+
+    public record ModeResult(
+            String mode,
+            int nodeCount,
+            int edgeCount,
+            Stats peakMemoryBytes,
+            Stats totalTimeMs,
+            Stats maxConcurrency
+    ) {
+    }
+
+    public record Stats(
+            double mean,
+            double std,
+            long min,
+            long max,
+            List<Long> samples
+    ) {
+    }
 }
